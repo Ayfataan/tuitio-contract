@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use super::*;
+use soroban_sdk::testutils::Ledger as _;
 use soroban_sdk::{
     testutils::Address as _, testutils::Events as _, testutils::MockAuth,
     testutils::MockAuthInvoke, xdr, Env, Event, FromVal, IntoVal, String, Vec,
@@ -164,6 +165,17 @@ fn suspend_blocks_payout_lookup() {
     client.verify(&school);
 
     client.suspend(&school);
+
+    // Suspension has a 24-hour (86400s) grace period.
+    assert!(
+        client.is_verified(&school),
+        "should be active during appeal window"
+    );
+
+    // After 24 hours, it is fully suspended.
+    let mut info = env.ledger().get();
+    info.timestamp += 86401;
+    env.ledger().set(info);
 
     assert!(!client.is_verified(&school));
     let err = client.try_payout_of(&school).err().unwrap().unwrap();
