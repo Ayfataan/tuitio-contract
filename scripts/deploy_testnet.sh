@@ -46,6 +46,10 @@ stellar contract invoke --id "$ESCROW_ID" --source "$SOURCE" --network "$NETWORK
      --registry "$REGISTRY_ID" \
      --dispute_window "$DISPUTE_WINDOW" >/dev/null
 
+echo "==> Authorizing the escrow to report reputation"
+stellar contract invoke --id "$REGISTRY_ID" --source "$SOURCE" --network "$NETWORK" \
+  -- set_escrow --escrow "$ESCROW_ID" >/dev/null
+
 cat > "$OUT" <<JSON
 {
   "network": "$NETWORK",

@@ -34,6 +34,7 @@ enum Action {
     ResolveRelease,
     ResolveRefund,
     Cancel,
+    Extend,
     /// Push the ledger clock forward far enough to close a dispute window.
     PassWindow,
     /// Push it forward, but not far enough.
@@ -48,6 +49,7 @@ fn action_strategy() -> impl Strategy<Value = Action> {
         1 => Just(Action::ResolveRelease),
         1 => Just(Action::ResolveRefund),
         1 => Just(Action::Cancel),
+        1 => Just(Action::Extend),
         3 => Just(Action::PassWindow),
         2 => Just(Action::Tick),
     ]
@@ -61,7 +63,6 @@ struct World {
     school_payout: Address,
     escrow_address: Address,
     grant_id: u64,
-    terms_total: u32,
 }
 
 fn world(terms_total: u32) -> World {
@@ -83,6 +84,7 @@ fn world(terms_total: u32) -> World {
     let escrow_id = env.register(TuitionEscrow, ());
     let escrow = TuitionEscrowClient::new(&env, &escrow_id);
     escrow.initialize(&escrow_admin, &registry_id, &WINDOW);
+    registry.set_escrow(&escrow_id);
 
     let sac = env.register_stellar_asset_contract_v2(token_admin);
     let token_id = sac.address();
@@ -114,7 +116,6 @@ fn world(terms_total: u32) -> World {
         sponsor,
         school_payout,
         grant_id,
-        terms_total,
     }
 }
 
@@ -166,7 +167,7 @@ impl World {
     /// everything after it is untouched.
     fn assert_terms_consistent(&self) {
         let grant = self.escrow.get_grant(&self.grant_id);
-        for index in 0..self.terms_total {
+        for index in 0..grant.terms_total {
             let term = self.escrow.get_term(&self.grant_id, &index);
             if index < grant.next_term {
                 assert!(
@@ -188,7 +189,7 @@ impl World {
 
     fn apply(&self, action: &Action) {
         let grant = self.escrow.get_grant(&self.grant_id);
-        let index = grant.next_term.min(self.terms_total.saturating_sub(1));
+        let index = grant.next_term.min(grant.terms_total.saturating_sub(1));
         match action {
             // Every call goes through try_ because most actions are illegal in
             // most states; the point is that an illegal call is rejected
@@ -215,6 +216,9 @@ impl World {
             }
             Action::Cancel => {
                 let _ = self.escrow.try_cancel_grant(&self.grant_id);
+            }
+            Action::Extend => {
+                let _ = self.escrow.try_extend_grant(&self.grant_id, &1);
             }
             Action::PassWindow => {
                 let now = self.env.ledger().timestamp();
@@ -263,14 +267,20 @@ proptest! {
         let mut highest = 0u32;
         for action in &actions {
             w.apply(action);
-            let next = w.escrow.get_grant(&w.grant_id).next_term;
+            let grant = w.escrow.get_grant(&w.grant_id);
+            let next = grant.next_term;
             prop_assert!(
                 next >= highest,
                 "next_term went backwards: {} after {}",
                 next,
                 highest
             );
-            prop_assert!(next <= terms_total, "next_term {} exceeds total", next);
+            prop_assert!(
+                next <= grant.terms_total,
+                "next_term {} exceeds total {}",
+                next,
+                grant.terms_total
+            );
             highest = next;
         }
     }
@@ -288,7 +298,7 @@ proptest! {
         }
         let grant = w.escrow.get_grant(&w.grant_id);
         if grant.status == GrantStatus::Completed {
-            prop_assert_eq!(grant.next_term, terms_total);
+            prop_assert_eq!(grant.next_term, grant.terms_total);
             prop_assert_eq!(w.token.balance(&w.escrow_address), 0);
             prop_assert_eq!(w.escrow.locked_amount(&w.grant_id), 0);
         }

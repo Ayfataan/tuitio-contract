@@ -115,7 +115,10 @@ SOURCE=my-key ./scripts/deploy_testnet.sh
 ```
 
 Deploys the registry first (the escrow stores its address at initialization),
-then the escrow, then initializes both, printing the contract IDs.
+then the escrow, initializes both, and calls `set_escrow` on the registry so it
+accepts reputation reports from that escrow, printing the contract IDs. Skip
+that last call and every `attest_term` traps with `EscrowNotSet`, because the
+registry will not record an attestation from an escrow it does not trust.
 
 ## Tests
 
