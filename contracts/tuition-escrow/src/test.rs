@@ -1980,13 +1980,31 @@ fn sweep_settles_a_batch_at_the_size_limit() {
         assert_eq!(f.escrow.get_grant(&id).status, GrantStatus::Completed);
     }
 
+    // Mainnet per-transaction limits, as enforced by the test host.
     let measured = f.env.cost_estimate().resources();
     assert!(
         measured.contract_events_size_bytes < 16_384,
-        "a full batch must stay inside the 16 KiB event budget"
+        "a full batch must stay inside the 16 KiB event budget, got {}",
+        measured.contract_events_size_bytes
     );
     assert!(
         measured.instructions < 400_000_000,
-        "a full batch must stay inside the CPU instruction budget"
+        "a full batch must stay inside the CPU instruction budget, got {}",
+        measured.instructions
+    );
+    assert!(
+        measured.disk_read_entries + measured.write_entries < 400,
+        "a full batch must stay inside the 400 entry transaction footprint, got {}",
+        measured.disk_read_entries + measured.write_entries
+    );
+    assert!(
+        measured.write_entries < 200,
+        "a full batch must stay inside the 200 write entries, got {}",
+        measured.write_entries
+    );
+    assert!(
+        measured.write_bytes < 132_096,
+        "a full batch must stay inside the 132 KiB write budget, got {}",
+        measured.write_bytes
     );
 }

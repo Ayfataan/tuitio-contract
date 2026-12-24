@@ -29,6 +29,8 @@ use soroban_sdk::{contract, contractimpl, Address, Env, String, Vec};
 
 /// Ledgers produced in roughly one day at ~5s close time.
 const DAY_IN_LEDGERS: u32 = 17_280;
+/// Suspension takes effect after 1 day (roughly).
+const SUSPENSION_TIMELOCK: u64 = 86_400;
 /// Extend the instance TTL when it drops below 30 days.
 const INSTANCE_TTL_THRESHOLD: u32 = DAY_IN_LEDGERS * 30;
 /// Extend the instance TTL out to 60 days.
@@ -163,16 +165,22 @@ impl InstitutionRegistry {
             return Err(RegistryError::InvalidStatus);
         }
         record.status = InstitutionStatus::Suspended;
+        record.registered_at = env.ledger().timestamp();
         Self::store(&env, &institution, &record);
         events::InstitutionSuspended {
             institution,
-            suspended_at: env.ledger().timestamp(),
+            suspended_at: record.registered_at,
         }
         .publish(&env);
         Ok(())
     }
 
     /// Rotates the address that receives tuition transfers.
+    ///
+    /// Emits [`events::PayoutUpdated`] carrying both the previous and new
+    /// payout addresses whenever the address actually changes. Passing the
+    /// current payout address is a no-op and emits no event so indexers and
+    /// auditors only observe real custody changes.
     ///
     /// Authorises: the institution's own `admin` address.
     pub fn update_payout(
@@ -182,12 +190,15 @@ impl InstitutionRegistry {
     ) -> Result<(), RegistryError> {
         let mut record = Self::load(&env, &institution)?;
         record.admin.require_auth();
-        let old = record.payout.clone();
+        if record.payout == new_payout {
+            return Ok(());
+        }
+        let old_payout = record.payout;
         record.payout = new_payout.clone();
         Self::store(&env, &institution, &record);
         events::PayoutUpdated {
             institution,
-            old_payout: old,
+            old_payout,
             new_payout,
         }
         .publish(&env);
@@ -265,21 +276,14 @@ impl InstitutionRegistry {
         institution: Address,
         timely: bool,
     ) -> Result<(), RegistryError> {
-        record(&env, &institution, |reputation| {
-            reputation.attestations = reputation.attestations.saturating_add(1);
-            if timely {
-                reputation.timely_attestations = reputation.timely_attestations.saturating_add(1);
-            }
-        })
+        record(&env, &institution, Outcome::Attested { timely })
     }
 
     /// Records that a sponsor disputed one of the institution's terms.
     ///
     /// Authorises: the configured escrow.
     pub fn record_dispute(env: Env, institution: Address) -> Result<(), RegistryError> {
-        record(&env, &institution, |reputation| {
-            reputation.disputes = reputation.disputes.saturating_add(1);
-        })
+        record(&env, &institution, Outcome::Disputed)
     }
 
     /// Records that a dispute was resolved against the institution, meaning
@@ -287,18 +291,14 @@ impl InstitutionRegistry {
     ///
     /// Authorises: the configured escrow.
     pub fn record_dispute_refunded(env: Env, institution: Address) -> Result<(), RegistryError> {
-        record(&env, &institution, |reputation| {
-            reputation.disputes_refunded = reputation.disputes_refunded.saturating_add(1);
-        })
+        record(&env, &institution, Outcome::DisputeRefunded)
     }
 
     /// Records that one of the institution's grants settled every term.
     ///
     /// Authorises: the configured escrow.
     pub fn record_grant_completed(env: Env, institution: Address) -> Result<(), RegistryError> {
-        record(&env, &institution, |reputation| {
-            reputation.completed_grants = reputation.completed_grants.saturating_add(1);
-        })
+        record(&env, &institution, Outcome::GrantCompleted)
     }
 
     /// The institution's reputation record, including the score derived from it.
@@ -401,7 +401,16 @@ impl InstitutionRegistry {
     /// can use it as a plain predicate.
     pub fn is_verified(env: Env, institution: Address) -> bool {
         match Self::load(&env, &institution) {
-            Ok(record) => record.status == InstitutionStatus::Verified,
+            Ok(record) => {
+                if record.status == InstitutionStatus::Suspended {
+                    let now = env.ledger().timestamp();
+                    if now < record.registered_at.saturating_add(SUSPENSION_TIMELOCK) {
+                        return true;
+                    }
+                    return false;
+                }
+                record.status == InstitutionStatus::Verified
+            }
             Err(_) => false,
         }
     }
@@ -513,22 +522,42 @@ impl InstitutionRegistry {
 
 // ----- reputation -----------------------------------------------------------
 
+/// One escrow-reported outcome, applied by [`record`].
+enum Outcome {
+    Attested { timely: bool },
+    Disputed,
+    DisputeRefunded,
+    GrantCompleted,
+}
+
 /// Applies one escrow-reported outcome to an institution's history and stores
 /// the recomputed score.
 ///
 /// Every reputation change in the registry goes through here, so the counters
 /// and the score cannot drift apart and no entry point can skip the escrow
 /// check or the timestamp.
-fn record(
-    env: &Env,
-    institution: &Address,
-    mutate: impl FnOnce(&mut InstitutionReputation),
-) -> Result<(), RegistryError> {
+fn record(env: &Env, institution: &Address, outcome: Outcome) -> Result<(), RegistryError> {
     require_escrow(env)?;
     InstitutionRegistry::load(env, institution)?;
 
     let mut reputation = load_reputation(env, institution);
-    mutate(&mut reputation);
+    match outcome {
+        Outcome::Attested { timely } => {
+            reputation.attestations = reputation.attestations.saturating_add(1);
+            if timely {
+                reputation.timely_attestations = reputation.timely_attestations.saturating_add(1);
+            }
+        }
+        Outcome::Disputed => {
+            reputation.disputes = reputation.disputes.saturating_add(1);
+        }
+        Outcome::DisputeRefunded => {
+            reputation.disputes_refunded = reputation.disputes_refunded.saturating_add(1);
+        }
+        Outcome::GrantCompleted => {
+            reputation.completed_grants = reputation.completed_grants.saturating_add(1);
+        }
+    }
     reputation.score = compute_score(&reputation);
     reputation.updated_at = env.ledger().timestamp();
     store_reputation(env, institution, &reputation);
